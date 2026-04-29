@@ -1,0 +1,59 @@
+{
+  "name": "n8n-nodes-proton-hydroxide",
+  "version": "0.1.0",
+  "description": "Stable polling trigger and IMAP actions for Proton via Hydroxide in n8n",
+  "keywords": [
+    "n8n-community-node-package",
+    "n8n",
+    "proton",
+    "hydroxide",
+    "imap",
+    "tor"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/narzoo/proton-hydroxide#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/narzoo/proton-hydroxide.git"
+  },
+  "bugs": {
+    "url": "https://github.com/narzoo/proton-hydroxide/issues"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "clean": "if exist dist rmdir /s /q dist",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "dev": "n8n-node-dev build --watch --no-copy",
+    "smoke:test": "npm run build && node scripts/smoke-test.js",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "n8n": {
+    "credentials": [
+      "dist/credentials/ProtonHydroxideAccounts.credentials.js"
+    ],
+    "nodes": [
+      "dist/nodes/ProtonHydroxideTrigger/ProtonHydroxideTrigger.node.js",
+      "dist/nodes/ProtonHydroxide/ProtonHydroxide.node.js"
+    ]
+  },
+  "dependencies": {
+    "@n8n/imap": "0.16.0",
+    "mailparser": "^3.9.3"
+  },
+  "devDependencies": {
+    "@types/mailparser": "^3.4.6",
+    "@types/node": "^25.6.0",
+    "n8n-core": "^2.16.1",
+    "n8n-node-dev": "^1.121.16",
+    "n8n-workflow": "^2.15.0",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=20.15"
+  }
+}

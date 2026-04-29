@@ -1,0 +1,8 @@
+﻿node_modules/
+dist/
+*.log
+*.tgz
+.n8n/
+.vscode/
+.DS_Store
+CODEX.md
