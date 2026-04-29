@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-proton-hydroxide",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Stable polling trigger and IMAP actions for Proton via Hydroxide in n8n",
   "keywords": [
     "n8n-community-node-package",
@@ -11,13 +11,13 @@
     "tor"
   ],
   "license": "MIT",
-  "homepage": "https://github.com/narzoo/proton-hydroxide#readme",
+  "homepage": "https://github.com/narzoo/proton-hydroxid#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/narzoo/proton-hydroxide.git"
+    "url": "git+https://github.com/narzoo/proton-hydroxid.git"
   },
   "bugs": {
-    "url": "https://github.com/narzoo/proton-hydroxide/issues"
+    "url": "https://github.com/narzoo/proton-hydroxid/issues"
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

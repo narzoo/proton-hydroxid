@@ -1,0 +1,11 @@
+import type { ImapSimple } from '@n8n/imap';
+import type { NormalizedProtonHydroxideCredential, ProtonHydroxideConnectionContext, ProtonHydroxideCredentialData } from './types';
+export declare function normalizeCredentialData(raw: ProtonHydroxideCredentialData): NormalizedProtonHydroxideCredential;
+export declare function getConfiguredAccounts(credential: NormalizedProtonHydroxideCredential): ProtonHydroxideConnectionContext[];
+export declare function getAccountByKey(credential: NormalizedProtonHydroxideCredential, accountKey: string): ProtonHydroxideConnectionContext | undefined;
+export declare function connectHydroxideAccount(credential: NormalizedProtonHydroxideCredential, context: ProtonHydroxideConnectionContext): Promise<ImapSimple>;
+export declare function testHydroxideAccountConnection(credential: NormalizedProtonHydroxideCredential, context: ProtonHydroxideConnectionContext): Promise<void>;
+export declare function withHydroxideConnection<T>(credential: NormalizedProtonHydroxideCredential, context: ProtonHydroxideConnectionContext, callback: (connection: ImapSimple) => Promise<T>): Promise<T>;
+export declare function mapWithConcurrency<T, R>(items: T[], concurrency: number, task: (item: T, index: number) => Promise<R>): Promise<R[]>;
+export declare function ensureMailboxName(mailbox?: string): string;
+export declare function parseCustomEmailRules(value?: string): Array<string | [string, string]>;

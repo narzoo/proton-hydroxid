@@ -29,10 +29,22 @@ export async function runProtonHydroxideCredentialTest(
 			};
 		}
 
-		await testHydroxideAccountConnection(normalized, accounts[0]);
+		for (const account of accounts) {
+			try {
+				await testHydroxideAccountConnection(normalized, account);
+			} catch (error) {
+				return {
+					status: 'Error',
+					message: `Account ${account.account.username} failed: ${
+						error instanceof Error ? error.message : 'Unknown connection error'
+					}`,
+				};
+			}
+		}
+
 		return {
 			status: 'OK',
-			message: `Connection to Hydroxide IMAP succeeded for ${accounts[0].account.username}.`,
+			message: `Connection to Hydroxide IMAP succeeded for ${accounts.length} account(s).`,
 		};
 	} catch (error) {
 		return {

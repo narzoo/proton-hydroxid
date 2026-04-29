@@ -1,0 +1,15 @@
+.git
+.github
+node_modules
+*.log
+.n8n
+.vscode
+.DS_Store
+CODEX.md
+PLAN.md
+credentials
+nodes
+scripts
+index.ts
+tsconfig.json
+n8n-nodes-proton-hydroxide-*.tgz

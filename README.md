@@ -146,10 +146,10 @@ from the upstream item whenever possible.
 
 Credential test:
 
-- checks Hydroxide IMAP login
-- opens the mailbox list for the first configured account
+- checks Hydroxide IMAP login for every configured account
+- opens the mailbox list for each configured account
 
-If the UI says "Connection tested successfully", the bridge login worked for that account.
+If the UI says "Connection tested successfully", every configured account in that credential passed.
 
 ## Smoke test
 

@@ -44,9 +44,12 @@ export class ProtonHydroxideAccounts implements ICredentialType {
 
 	displayName = 'Proton Hydroxide Accounts';
 
-	documentationUrl = 'https://github.com/narzoo/proton-hydroxide';
+	documentationUrl = 'https://github.com/narzoo/proton-hydroxid';
 
-	supportedNodes = ['protonHydroxideTrigger', 'protonHydroxide'];
+	supportedNodes = [
+		'n8n-nodes-proton-hydroxide.protonHydroxideTrigger',
+		'n8n-nodes-proton-hydroxide.protonHydroxide',
+	];
 
 	icon = 'fa:atom' as const;
 
