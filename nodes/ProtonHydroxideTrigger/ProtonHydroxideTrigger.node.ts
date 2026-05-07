@@ -18,6 +18,12 @@ import {
 	parseCustomEmailRules,
 	withHydroxideConnection,
 } from '../shared/protonHydroxideTransport';
+import {
+	getTorRecoveryDocsUrl,
+	probeTorControl,
+	requestTorNewnym,
+	type TorControlProbeResult,
+} from '../shared/torControl';
 import type { ProtonHydroxideCredentialData } from '../shared/types';
 
 function formatPollingError(error: unknown): string {
@@ -26,7 +32,12 @@ function formatPollingError(error: unknown): string {
 
 interface ProtonPollingState {
 	consecutiveFailures: number;
+	lastRecoveryAt: number;
 }
+
+const DEFAULT_RECOVERY_FAILURE_THRESHOLD = 3;
+const DEFAULT_RECOVERY_COOLDOWN_MS = 10 * 60_000;
+let lastGlobalRecoveryAt = 0;
 
 function isTransientPollingError(error: unknown): boolean {
 	const message = formatPollingError(error).toLowerCase();
@@ -208,13 +219,36 @@ export class ProtonHydroxideTrigger implements INodeType {
 		const pollingIntervalSeconds = Math.max(5, Number(options.pollingIntervalSeconds ?? 60));
 		const initialDelayMs = stableHash(`${this.getNode().name}::${mailbox}`) %
 			(pollingIntervalSeconds * 1000);
+		const failureThreshold = Math.max(
+			1,
+			Number(
+				process.env.PROTON_TOR_RECOVERY_FAILURE_THRESHOLD ??
+					process.env.MAILO_TOR_RECOVERY_FAILURE_THRESHOLD ??
+					DEFAULT_RECOVERY_FAILURE_THRESHOLD,
+			),
+		);
+		const recoveryCooldownMs = Math.max(
+			60_000,
+			Number(
+				process.env.PROTON_TOR_RECOVERY_COOLDOWN_MS ??
+					process.env.MAILO_TOR_RECOVERY_COOLDOWN_MS ??
+					DEFAULT_RECOVERY_COOLDOWN_MS,
+			),
+		);
+		let torControlProbe: TorControlProbeResult = await probeTorControl();
 
 		let isPolling = false;
 		let isClosed = false;
 		const pollingStates = new Map<string, ProtonPollingState>();
 
 		console.info(
-			`Proton Hydroxide Trigger "${this.getNode().name}" started with ${accounts.length} account(s), mailbox "${mailbox}", polling=${pollingIntervalSeconds}s, initialDelay=${initialDelayMs}ms, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms, authTimeout=${normalized.hydroxide.authTimeoutMs}ms.`,
+			`Proton Hydroxide Trigger "${this.getNode().name}" started in ${
+				torControlProbe.available ? 'full' : 'limited'
+			} recovery mode with ${accounts.length} account(s), mailbox "${mailbox}", polling=${pollingIntervalSeconds}s, initialDelay=${initialDelayMs}ms, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms, authTimeout=${normalized.hydroxide.authTimeoutMs}ms. ${
+				torControlProbe.available
+					? torControlProbe.message
+					: `${torControlProbe.message} Full Tor recovery disabled. See ${getTorRecoveryDocsUrl()}`
+			}`,
 		);
 
 		const executePollCycle = async () => {
@@ -234,7 +268,10 @@ export class ProtonHydroxideTrigger implements INodeType {
 						}
 
 						const stateKey = `${accountContext.accountKey}::${mailbox.toUpperCase()}`;
-						const state = pollingStates.get(stateKey) ?? { consecutiveFailures: 0 };
+						const state = pollingStates.get(stateKey) ?? {
+							consecutiveFailures: 0,
+							lastRecoveryAt: 0,
+						};
 						pollingStates.set(stateKey, state);
 						const accountLabel = accountContext.account.label || accountContext.account.username;
 
@@ -300,8 +337,41 @@ export class ProtonHydroxideTrigger implements INodeType {
 								state.consecutiveFailures = 0;
 							}
 
+							const now = Date.now();
+							const cooldownExpired =
+								now - Math.max(state.lastRecoveryAt, lastGlobalRecoveryAt) >=
+								recoveryCooldownMs;
+							if (
+								torControlProbe.available &&
+								state.consecutiveFailures >= failureThreshold &&
+								cooldownExpired
+							) {
+								try {
+									await requestTorNewnym();
+									state.lastRecoveryAt = now;
+									lastGlobalRecoveryAt = now;
+									console.warn(
+										`Proton Hydroxide Trigger "${this.getNode().name}" requested Tor NEWNYM after ${state.consecutiveFailures} consecutive failure(s) for account "${accountLabel}" mailbox "${mailbox}".`,
+									);
+								} catch (recoveryError) {
+									torControlProbe = {
+										available: false,
+										authMode: torControlProbe.authMode,
+										message:
+											recoveryError instanceof Error
+												? recoveryError.message
+												: String(recoveryError),
+									};
+									console.warn(
+										`Proton Hydroxide Trigger "${this.getNode().name}" failed to request Tor NEWNYM: ${torControlProbe.message}. Falling back to limited recovery mode. See ${getTorRecoveryDocsUrl()}`,
+									);
+								}
+							}
+
 							console.warn(
-								`Proton Hydroxide Trigger "${this.getNode().name}" account "${accountLabel}" mailbox "${mailbox}" polling skipped [failures=${state.consecutiveFailures}, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms]: ${formatPollingError(error)}`,
+								`Proton Hydroxide Trigger "${this.getNode().name}" account "${accountLabel}" mailbox "${mailbox}" polling skipped [mode=${
+									torControlProbe.available ? 'full' : 'limited'
+								}, failures=${state.consecutiveFailures}/${failureThreshold}, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms]: ${formatPollingError(error)}`,
 							);
 							return [];
 						}
