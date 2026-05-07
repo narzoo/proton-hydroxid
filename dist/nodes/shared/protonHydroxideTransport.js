@@ -16,6 +16,25 @@ const DEFAULT_CONNECTION_TIMEOUT_MS = 45_000;
 const DEFAULT_AUTH_TIMEOUT_MS = 45_000;
 const DEFAULT_SOCKET_TIMEOUT_MS = 60_000;
 const DEFAULT_CONCURRENCY_LIMIT = 1;
+const LEGACY_CONNECTION_TIMEOUT_MS = 20_000;
+const LEGACY_AUTH_TIMEOUT_MS = 20_000;
+const LEGACY_SOCKET_TIMEOUT_MS = 30_000;
+const LEGACY_CONCURRENCY_LIMIT = 3;
+function normalizeLegacyNumericValue(value, legacyDefault, safeDefault, options) {
+    const numeric = Number(value ?? safeDefault);
+    const baseValue = Number.isFinite(numeric) && numeric > 0
+        ? numeric === legacyDefault
+            ? safeDefault
+            : numeric
+        : safeDefault;
+    if (options?.min !== undefined && baseValue < options.min) {
+        return options.min;
+    }
+    if (options?.max !== undefined && baseValue > options.max) {
+        return options.max;
+    }
+    return baseValue;
+}
 function normalizeCredentialData(raw) {
     const accounts = (raw.accounts?.account ?? [])
         .map((account) => ({
@@ -29,10 +48,10 @@ function normalizeCredentialData(raw) {
         hydroxide: {
             host: `${raw.hydroxideHost ?? DEFAULT_HYDROXIDE_HOST}`.trim() || DEFAULT_HYDROXIDE_HOST,
             port: Number(raw.hydroxidePort ?? DEFAULT_HYDROXIDE_PORT),
-            connectionTimeoutMs: Number(raw.connectionTimeoutMs ?? DEFAULT_CONNECTION_TIMEOUT_MS),
-            authTimeoutMs: Number(raw.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS),
-            socketTimeoutMs: Number(raw.socketTimeoutMs ?? DEFAULT_SOCKET_TIMEOUT_MS),
-            concurrencyLimit: Math.max(1, Number(raw.concurrencyLimit ?? DEFAULT_CONCURRENCY_LIMIT)),
+            connectionTimeoutMs: normalizeLegacyNumericValue(raw.connectionTimeoutMs, LEGACY_CONNECTION_TIMEOUT_MS, DEFAULT_CONNECTION_TIMEOUT_MS, { min: DEFAULT_CONNECTION_TIMEOUT_MS }),
+            authTimeoutMs: normalizeLegacyNumericValue(raw.authTimeoutMs, LEGACY_AUTH_TIMEOUT_MS, DEFAULT_AUTH_TIMEOUT_MS, { min: DEFAULT_AUTH_TIMEOUT_MS }),
+            socketTimeoutMs: normalizeLegacyNumericValue(raw.socketTimeoutMs, LEGACY_SOCKET_TIMEOUT_MS, DEFAULT_SOCKET_TIMEOUT_MS, { min: DEFAULT_SOCKET_TIMEOUT_MS }),
+            concurrencyLimit: normalizeLegacyNumericValue(raw.concurrencyLimit, LEGACY_CONCURRENCY_LIMIT, DEFAULT_CONCURRENCY_LIMIT, { min: DEFAULT_CONCURRENCY_LIMIT, max: DEFAULT_CONCURRENCY_LIMIT }),
         },
         accounts,
     };
