@@ -8,6 +8,25 @@ const protonHydroxideTransport_1 = require("../shared/protonHydroxideTransport")
 function formatPollingError(error) {
     return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }
+function isTransientPollingError(error) {
+    const message = formatPollingError(error).toLowerCase();
+    return [
+        'timeout',
+        'connection closed unexpectedly',
+        'socket closed',
+        'econnreset',
+        'etimedout',
+        'ehostunreach',
+        'enetunreach',
+    ].some((needle) => message.includes(needle));
+}
+function stableHash(value) {
+    let hash = 0;
+    for (let index = 0; index < value.length; index += 1) {
+        hash = (hash * 31 + value.charCodeAt(index)) >>> 0;
+    }
+    return hash;
+}
 const properties = [
     {
         displayName: 'Mailbox Name',
@@ -150,8 +169,12 @@ class ProtonHydroxideTrigger {
         const searchCriteria = (0, protonHydroxideTransport_1.parseCustomEmailRules)(options.customEmailRules);
         const attachmentPrefix = options.attachmentPrefix?.trim() || 'attachment_';
         const pollingIntervalSeconds = Math.max(5, Number(options.pollingIntervalSeconds ?? 60));
+        const initialDelayMs = stableHash(`${this.getNode().name}::${mailbox}`) %
+            (pollingIntervalSeconds * 1000);
         let isPolling = false;
         let isClosed = false;
+        const pollingStates = new Map();
+        console.info(`Proton Hydroxide Trigger "${this.getNode().name}" started with ${accounts.length} account(s), mailbox "${mailbox}", polling=${pollingIntervalSeconds}s, initialDelay=${initialDelayMs}ms, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms, authTimeout=${normalized.hydroxide.authTimeoutMs}ms.`);
         const executePollCycle = async () => {
             if (isClosed || isPolling) {
                 return;
@@ -162,37 +185,55 @@ class ProtonHydroxideTrigger {
                     if (isClosed) {
                         return [];
                     }
-                    return await (0, protonHydroxideTransport_1.withHydroxideConnection)(normalized, { ...accountContext, mailbox }, async (connection) => {
-                        if (isClosed) {
-                            return [];
-                        }
-                        await connection.openBox(mailbox);
-                        if (isClosed) {
-                            return [];
-                        }
-                        const messages = await connection.search(searchCriteria, {
-                            bodies: ['HEADER', 'TEXT', ''],
-                            struct: true,
-                            markSeen: false,
-                        });
-                        const items = [];
-                        for (const message of messages) {
+                    const stateKey = `${accountContext.accountKey}::${mailbox.toUpperCase()}`;
+                    const state = pollingStates.get(stateKey) ?? { consecutiveFailures: 0 };
+                    pollingStates.set(stateKey, state);
+                    const accountLabel = accountContext.account.label || accountContext.account.username;
+                    try {
+                        const items = await (0, protonHydroxideTransport_1.withHydroxideConnection)(normalized, { ...accountContext, mailbox }, async (connection) => {
                             if (isClosed) {
                                 return [];
                             }
-                            const item = await (0, formatters_1.formatMailMessage)(this, format, message, { ...accountContext, mailbox }, downloadAttachments, attachmentPrefix);
-                            items.push(item);
-                            if (typeof message.attributes.uid === 'number') {
-                                if (postProcessAction === 'read') {
-                                    await connection.addFlags([message.attributes.uid], '\\Seen');
+                            await connection.openBox(mailbox);
+                            if (isClosed) {
+                                return [];
+                            }
+                            const messages = await connection.search(searchCriteria, {
+                                bodies: ['HEADER', 'TEXT', ''],
+                                struct: true,
+                                markSeen: false,
+                            });
+                            const formattedItems = [];
+                            for (const message of messages) {
+                                if (isClosed) {
+                                    return [];
                                 }
-                                if (flaggedAfterRead) {
-                                    await connection.addFlags([message.attributes.uid], '\\Flagged');
+                                const item = await (0, formatters_1.formatMailMessage)(this, format, message, { ...accountContext, mailbox }, downloadAttachments, attachmentPrefix);
+                                formattedItems.push(item);
+                                if (typeof message.attributes.uid === 'number') {
+                                    if (postProcessAction === 'read') {
+                                        await connection.addFlags([message.attributes.uid], '\\Seen');
+                                    }
+                                    if (flaggedAfterRead) {
+                                        await connection.addFlags([message.attributes.uid], '\\Flagged');
+                                    }
                                 }
                             }
-                        }
+                            return formattedItems;
+                        });
+                        state.consecutiveFailures = 0;
                         return items;
-                    });
+                    }
+                    catch (error) {
+                        if (isTransientPollingError(error)) {
+                            state.consecutiveFailures += 1;
+                        }
+                        else {
+                            state.consecutiveFailures = 0;
+                        }
+                        console.warn(`Proton Hydroxide Trigger "${this.getNode().name}" account "${accountLabel}" mailbox "${mailbox}" polling skipped [failures=${state.consecutiveFailures}, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms]: ${formatPollingError(error)}`);
+                        return [];
+                    }
                 });
                 const flatItems = resultGroups.flat();
                 if (!isClosed && flatItems.length) {
@@ -211,10 +252,13 @@ class ProtonHydroxideTrigger {
         const intervalHandle = setInterval(() => {
             void executePollCycle();
         }, pollingIntervalSeconds * 1000);
-        void executePollCycle();
+        const startupHandle = setTimeout(() => {
+            void executePollCycle();
+        }, initialDelayMs);
         return {
             closeFunction: async () => {
                 isClosed = true;
+                clearTimeout(startupHandle);
                 clearInterval(intervalHandle);
             },
             manualTriggerFunction: async () => {

@@ -12,10 +12,10 @@ exports.parseCustomEmailRules = parseCustomEmailRules;
 const imap_1 = require("@n8n/imap");
 const DEFAULT_HYDROXIDE_HOST = 'n8n-hydroxide';
 const DEFAULT_HYDROXIDE_PORT = 1143;
-const DEFAULT_CONNECTION_TIMEOUT_MS = 20_000;
-const DEFAULT_AUTH_TIMEOUT_MS = 20_000;
-const DEFAULT_SOCKET_TIMEOUT_MS = 30_000;
-const DEFAULT_CONCURRENCY_LIMIT = 3;
+const DEFAULT_CONNECTION_TIMEOUT_MS = 45_000;
+const DEFAULT_AUTH_TIMEOUT_MS = 45_000;
+const DEFAULT_SOCKET_TIMEOUT_MS = 60_000;
+const DEFAULT_CONCURRENCY_LIMIT = 1;
 function normalizeCredentialData(raw) {
     const accounts = (raw.accounts?.account ?? [])
         .map((account) => ({
