@@ -45,6 +45,8 @@ The main reason is stability:
 - reads matching emails
 - optionally updates flags
 - closes the connection cleanly
+- trigger startup is deterministically staggered to avoid all Proton workflows hammering one shared Hydroxide bridge at the same second
+- one account timeout no longer aborts the whole multi-account polling cycle
 
 Transient IMAP errors are logged and skipped instead of forcing n8n to reactivate the whole workflow. This is designed to reduce ghost trigger instances and runaway duplicate deliveries.
 
@@ -68,6 +70,17 @@ Examples:
 - `Concurrency Limit = 3` and `50` accounts in the credential -> it checks `3` at a time until all are done
 
 The next account starts as soon as one active slot finishes. There is no fixed artificial delay between accounts.
+
+### Current defaults
+
+`v0.1.2` is conservative by design for a shared Hydroxide bridge:
+
+- `Connection Timeout = 45000 ms`
+- `Auth Timeout = 45000 ms`
+- `Socket Timeout = 60000 ms`
+- `Concurrency Limit = 1`
+
+The goal is to reduce synchronized timeout storms against one shared `hydroxide:1143`.
 
 ## Installing in n8n
 

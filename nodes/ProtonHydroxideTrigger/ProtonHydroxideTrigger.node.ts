@@ -24,6 +24,31 @@ function formatPollingError(error: unknown): string {
 	return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }
 
+interface ProtonPollingState {
+	consecutiveFailures: number;
+}
+
+function isTransientPollingError(error: unknown): boolean {
+	const message = formatPollingError(error).toLowerCase();
+	return [
+		'timeout',
+		'connection closed unexpectedly',
+		'socket closed',
+		'econnreset',
+		'etimedout',
+		'ehostunreach',
+		'enetunreach',
+	].some((needle) => message.includes(needle));
+}
+
+function stableHash(value: string): number {
+	let hash = 0;
+	for (let index = 0; index < value.length; index += 1) {
+		hash = (hash * 31 + value.charCodeAt(index)) >>> 0;
+	}
+	return hash;
+}
+
 const properties: INodeProperties[] = [
 	{
 		displayName: 'Mailbox Name',
@@ -181,9 +206,16 @@ export class ProtonHydroxideTrigger implements INodeType {
 		const searchCriteria = parseCustomEmailRules(options.customEmailRules);
 		const attachmentPrefix = options.attachmentPrefix?.trim() || 'attachment_';
 		const pollingIntervalSeconds = Math.max(5, Number(options.pollingIntervalSeconds ?? 60));
+		const initialDelayMs = stableHash(`${this.getNode().name}::${mailbox}`) %
+			(pollingIntervalSeconds * 1000);
 
 		let isPolling = false;
 		let isClosed = false;
+		const pollingStates = new Map<string, ProtonPollingState>();
+
+		console.info(
+			`Proton Hydroxide Trigger "${this.getNode().name}" started with ${accounts.length} account(s), mailbox "${mailbox}", polling=${pollingIntervalSeconds}s, initialDelay=${initialDelayMs}ms, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms, authTimeout=${normalized.hydroxide.authTimeoutMs}ms.`,
+		);
 
 		const executePollCycle = async () => {
 			if (isClosed || isPolling) {
@@ -201,57 +233,78 @@ export class ProtonHydroxideTrigger implements INodeType {
 							return [];
 						}
 
-						return await withHydroxideConnection(
-							normalized,
-							{ ...accountContext, mailbox },
-							async (connection) => {
-								if (isClosed) {
-									return [];
-								}
+						const stateKey = `${accountContext.accountKey}::${mailbox.toUpperCase()}`;
+						const state = pollingStates.get(stateKey) ?? { consecutiveFailures: 0 };
+						pollingStates.set(stateKey, state);
+						const accountLabel = accountContext.account.label || accountContext.account.username;
 
-								await connection.openBox(mailbox);
-
-								if (isClosed) {
-									return [];
-								}
-
-								const messages = await connection.search(searchCriteria as never, {
-									bodies: ['HEADER', 'TEXT', ''],
-									struct: true,
-									markSeen: false,
-								} as never);
-
-								const items: INodeExecutionData[] = [];
-								for (const message of messages) {
+						try {
+							const items = await withHydroxideConnection(
+								normalized,
+								{ ...accountContext, mailbox },
+								async (connection) => {
 									if (isClosed) {
 										return [];
 									}
 
-									const item = await formatMailMessage(
-										this,
-										format,
-										message,
-										{ ...accountContext, mailbox },
-										downloadAttachments,
-										attachmentPrefix,
-									);
+									await connection.openBox(mailbox);
 
-									items.push(item);
+									if (isClosed) {
+										return [];
+									}
 
-									if (typeof message.attributes.uid === 'number') {
-										if (postProcessAction === 'read') {
-											await connection.addFlags([message.attributes.uid], '\\Seen');
+									const messages = await connection.search(searchCriteria as never, {
+										bodies: ['HEADER', 'TEXT', ''],
+										struct: true,
+										markSeen: false,
+									} as never);
+
+									const formattedItems: INodeExecutionData[] = [];
+									for (const message of messages) {
+										if (isClosed) {
+											return [];
 										}
 
-										if (flaggedAfterRead) {
-											await connection.addFlags([message.attributes.uid], '\\Flagged');
+										const item = await formatMailMessage(
+											this,
+											format,
+											message,
+											{ ...accountContext, mailbox },
+											downloadAttachments,
+											attachmentPrefix,
+										);
+
+										formattedItems.push(item);
+
+										if (typeof message.attributes.uid === 'number') {
+											if (postProcessAction === 'read') {
+												await connection.addFlags([message.attributes.uid], '\\Seen');
+											}
+
+											if (flaggedAfterRead) {
+												await connection.addFlags([message.attributes.uid], '\\Flagged');
+											}
 										}
 									}
-								}
 
-								return items;
-							},
-						);
+									return formattedItems;
+								},
+							);
+
+							state.consecutiveFailures = 0;
+							return items;
+						} catch (error) {
+							if (isTransientPollingError(error)) {
+								state.consecutiveFailures += 1;
+							} else {
+								state.consecutiveFailures = 0;
+							}
+
+							console.warn(
+								`Proton Hydroxide Trigger "${this.getNode().name}" account "${accountLabel}" mailbox "${mailbox}" polling skipped [failures=${state.consecutiveFailures}, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms]: ${formatPollingError(error)}`,
+							);
+							return [];
+						}
 					},
 				);
 
@@ -274,11 +327,14 @@ export class ProtonHydroxideTrigger implements INodeType {
 			void executePollCycle();
 		}, pollingIntervalSeconds * 1000);
 
-		void executePollCycle();
+		const startupHandle = setTimeout(() => {
+			void executePollCycle();
+		}, initialDelayMs);
 
 		return {
 			closeFunction: async () => {
 				isClosed = true;
+				clearTimeout(startupHandle);
 				clearInterval(intervalHandle);
 			},
 			manualTriggerFunction: async () => {
