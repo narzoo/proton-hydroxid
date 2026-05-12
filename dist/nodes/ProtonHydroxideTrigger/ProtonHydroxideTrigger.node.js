@@ -4,24 +4,18 @@ exports.ProtonHydroxideTrigger = void 0;
 const n8n_workflow_1 = require("n8n-workflow");
 const credentialTest_1 = require("../shared/credentialTest");
 const formatters_1 = require("../shared/formatters");
+const bridgeScheduler_1 = require("../shared/bridgeScheduler");
 const protonHydroxideTransport_1 = require("../shared/protonHydroxideTransport");
-const torControl_1 = require("../shared/torControl");
 function formatPollingError(error) {
     return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }
-const DEFAULT_RECOVERY_FAILURE_THRESHOLD = 3;
-const DEFAULT_RECOVERY_COOLDOWN_MS = 10 * 60_000;
-let lastGlobalRecoveryAt = 0;
-function isTransientPollingError(error) {
+function isAccountAuthIssue(error) {
     const message = formatPollingError(error).toLowerCase();
     return [
-        'timeout',
-        'connection closed unexpectedly',
-        'socket closed',
-        'econnreset',
-        'etimedout',
-        'ehostunreach',
-        'enetunreach',
+        'cannot re-authenticate',
+        'invalid refresh token',
+        'complete captcha',
+        'invalid username or password',
     ].some((needle) => message.includes(needle));
 }
 function stableHash(value) {
@@ -175,108 +169,109 @@ class ProtonHydroxideTrigger {
         const pollingIntervalSeconds = Math.max(5, Number(options.pollingIntervalSeconds ?? 60));
         const initialDelayMs = stableHash(`${this.getNode().name}::${mailbox}`) %
             (pollingIntervalSeconds * 1000);
-        const failureThreshold = Math.max(1, Number(process.env.PROTON_TOR_RECOVERY_FAILURE_THRESHOLD ??
-            process.env.MAILO_TOR_RECOVERY_FAILURE_THRESHOLD ??
-            DEFAULT_RECOVERY_FAILURE_THRESHOLD));
-        const recoveryCooldownMs = Math.max(60_000, Number(process.env.PROTON_TOR_RECOVERY_COOLDOWN_MS ??
-            process.env.MAILO_TOR_RECOVERY_COOLDOWN_MS ??
-            DEFAULT_RECOVERY_COOLDOWN_MS));
-        let torControlProbe = await (0, torControl_1.probeTorControl)();
+        const bridgeKey = `${normalized.hydroxide.host}:${normalized.hydroxide.port}`;
+        const nodeInstanceKey = `${this.getNode().id ?? this.getNode().name}`;
         let isPolling = false;
         let isClosed = false;
-        const pollingStates = new Map();
-        console.info(`Proton Hydroxide Trigger "${this.getNode().name}" started in ${torControlProbe.available ? 'full' : 'limited'} recovery mode with ${accounts.length} account(s), mailbox "${mailbox}", polling=${pollingIntervalSeconds}s, initialDelay=${initialDelayMs}ms, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms, authTimeout=${normalized.hydroxide.authTimeoutMs}ms. ${torControlProbe.available
-            ? torControlProbe.message
-            : `${torControlProbe.message} Full Tor recovery disabled. See ${(0, torControl_1.getTorRecoveryDocsUrl)()}`}`);
+        console.info(`Proton Hydroxide Trigger "${this.getNode().name}" started with ${accounts.length} account(s), mailbox "${mailbox}", polling=${pollingIntervalSeconds}s, initialDelay=${initialDelayMs}ms, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms, authTimeout=${normalized.hydroxide.authTimeoutMs}ms, bridge="${bridgeKey}". Shared bridge scheduler is enabled.`);
         const executePollCycle = async () => {
             if (isClosed || isPolling) {
                 return;
             }
             isPolling = true;
             try {
+                const cycleStats = {
+                    executed: 0,
+                    coalesced: 0,
+                    cooldown: 0,
+                    bridgeErrors: 0,
+                    authIssues: 0,
+                };
                 const resultGroups = await (0, protonHydroxideTransport_1.mapWithConcurrency)(accounts, normalized.hydroxide.concurrencyLimit, async (accountContext) => {
                     if (isClosed) {
                         return [];
                     }
-                    const stateKey = `${accountContext.accountKey}::${mailbox.toUpperCase()}`;
-                    const state = pollingStates.get(stateKey) ?? {
-                        consecutiveFailures: 0,
-                        lastRecoveryAt: 0,
-                    };
-                    pollingStates.set(stateKey, state);
                     const accountLabel = accountContext.account.label || accountContext.account.username;
+                    const dedupeKey = `${nodeInstanceKey}::${accountContext.accountKey}::${mailbox.toUpperCase()}`;
                     try {
-                        const items = await (0, protonHydroxideTransport_1.withHydroxideConnection)(normalized, { ...accountContext, mailbox }, async (connection) => {
-                            if (isClosed) {
-                                return [];
-                            }
-                            await connection.openBox(mailbox);
-                            if (isClosed) {
-                                return [];
-                            }
-                            const messages = await connection.search(searchCriteria, {
-                                bodies: ['HEADER', 'TEXT', ''],
-                                struct: true,
-                                markSeen: false,
-                            });
-                            const formattedItems = [];
-                            for (const message of messages) {
+                        const scheduled = await (0, bridgeScheduler_1.scheduleBridgeTask)({
+                            bridgeKey,
+                            dedupeKey,
+                            nodeName: this.getNode().name,
+                            accountLabel,
+                            mailbox,
+                            run: async () => await (0, protonHydroxideTransport_1.withHydroxideConnection)(normalized, { ...accountContext, mailbox }, async (connection) => {
                                 if (isClosed) {
                                     return [];
                                 }
-                                const item = await (0, formatters_1.formatMailMessage)(this, format, message, { ...accountContext, mailbox }, downloadAttachments, attachmentPrefix);
-                                formattedItems.push(item);
-                                if (typeof message.attributes.uid === 'number') {
-                                    if (postProcessAction === 'read') {
-                                        await connection.addFlags([message.attributes.uid], '\\Seen');
+                                await connection.openBox(mailbox);
+                                if (isClosed) {
+                                    return [];
+                                }
+                                const messages = await connection.search(searchCriteria, {
+                                    bodies: ['HEADER', 'TEXT', ''],
+                                    struct: true,
+                                    markSeen: false,
+                                });
+                                const formattedItems = [];
+                                for (const message of messages) {
+                                    if (isClosed) {
+                                        return [];
                                     }
-                                    if (flaggedAfterRead) {
-                                        await connection.addFlags([message.attributes.uid], '\\Flagged');
+                                    const item = await (0, formatters_1.formatMailMessage)(this, format, message, { ...accountContext, mailbox }, downloadAttachments, attachmentPrefix);
+                                    formattedItems.push(item);
+                                    if (typeof message.attributes.uid === 'number') {
+                                        if (postProcessAction === 'read') {
+                                            await connection.addFlags([message.attributes.uid], '\\Seen');
+                                        }
+                                        if (flaggedAfterRead) {
+                                            await connection.addFlags([message.attributes.uid], '\\Flagged');
+                                        }
                                     }
                                 }
-                            }
-                            return formattedItems;
+                                return formattedItems;
+                            }),
+                            probe: async () => await (0, protonHydroxideTransport_1.testHydroxideAccountConnection)(normalized, {
+                                ...accountContext,
+                                mailbox,
+                            }),
                         });
-                        state.consecutiveFailures = 0;
-                        return items;
+                        if (scheduled.kind === 'executed') {
+                            cycleStats.executed += 1;
+                            return scheduled.value;
+                        }
+                        if (scheduled.kind === 'coalesced') {
+                            cycleStats.coalesced += 1;
+                            return [];
+                        }
+                        if (scheduled.kind === 'bridge-error') {
+                            cycleStats.bridgeErrors += 1;
+                            return [];
+                        }
+                        cycleStats.cooldown += 1;
+                        return [];
                     }
                     catch (error) {
-                        if (isTransientPollingError(error)) {
-                            state.consecutiveFailures += 1;
+                        if (isAccountAuthIssue(error)) {
+                            cycleStats.authIssues += 1;
+                            console.warn(`Proton Hydroxide Trigger "${this.getNode().name}" account auth issue for "${accountLabel}" mailbox "${mailbox}": ${formatPollingError(error)}`);
+                            return [];
                         }
-                        else {
-                            state.consecutiveFailures = 0;
-                        }
-                        const now = Date.now();
-                        const cooldownExpired = now - Math.max(state.lastRecoveryAt, lastGlobalRecoveryAt) >=
-                            recoveryCooldownMs;
-                        if (torControlProbe.available &&
-                            state.consecutiveFailures >= failureThreshold &&
-                            cooldownExpired) {
-                            try {
-                                await (0, torControl_1.requestTorNewnym)();
-                                state.lastRecoveryAt = now;
-                                lastGlobalRecoveryAt = now;
-                                console.warn(`Proton Hydroxide Trigger "${this.getNode().name}" requested Tor NEWNYM after ${state.consecutiveFailures} consecutive failure(s) for account "${accountLabel}" mailbox "${mailbox}".`);
-                            }
-                            catch (recoveryError) {
-                                torControlProbe = {
-                                    available: false,
-                                    authMode: torControlProbe.authMode,
-                                    message: recoveryError instanceof Error
-                                        ? recoveryError.message
-                                        : String(recoveryError),
-                                };
-                                console.warn(`Proton Hydroxide Trigger "${this.getNode().name}" failed to request Tor NEWNYM: ${torControlProbe.message}. Falling back to limited recovery mode. See ${(0, torControl_1.getTorRecoveryDocsUrl)()}`);
-                            }
-                        }
-                        console.warn(`Proton Hydroxide Trigger "${this.getNode().name}" account "${accountLabel}" mailbox "${mailbox}" polling skipped [mode=${torControlProbe.available ? 'full' : 'limited'}, failures=${state.consecutiveFailures}/${failureThreshold}, concurrency=${normalized.hydroxide.concurrencyLimit}, connectTimeout=${normalized.hydroxide.connectionTimeoutMs}ms]: ${formatPollingError(error)}`);
+                        console.warn(`Proton Hydroxide Trigger "${this.getNode().name}" account "${accountLabel}" mailbox "${mailbox}" polling skipped: ${formatPollingError(error)}`);
                         return [];
                     }
                 });
                 const flatItems = resultGroups.flat();
                 if (!isClosed && flatItems.length) {
                     this.emit([flatItems]);
+                }
+                const bridgeStatus = (0, bridgeScheduler_1.getBridgeStatusSnapshot)(bridgeKey);
+                if (flatItems.length > 0 ||
+                    cycleStats.coalesced > 0 ||
+                    cycleStats.cooldown > 0 ||
+                    cycleStats.bridgeErrors > 0 ||
+                    cycleStats.authIssues > 0) {
+                    console.info(`Proton Hydroxide Trigger "${this.getNode().name}" cycle summary [items=${flatItems.length}, executed=${cycleStats.executed}, coalesced=${cycleStats.coalesced}, cooldown=${cycleStats.cooldown}, bridgeErrors=${cycleStats.bridgeErrors}, authIssues=${cycleStats.authIssues}, bridgeStatus=${bridgeStatus.status}, bridgeFailures=${bridgeStatus.bridgeFailures}/1, queueDepth=${bridgeStatus.queueDepth}, coalescedRequests=${bridgeStatus.coalescedRequests}]`);
                 }
             }
             catch (error) {

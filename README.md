@@ -46,10 +46,12 @@ The main reason is stability:
 - optionally updates flags
 - closes the connection cleanly
 - trigger startup is deterministically staggered to avoid all Proton workflows hammering one shared Hydroxide bridge at the same second
+- one shared bridge scheduler now serializes real IMAP logins per `hydroxideHost:port` across Proton workflows inside one `n8n-server`
+- duplicate poll requests for the same `node + account + mailbox` are coalesced instead of building an endless queue
+- one bridge timeout no longer turns into a storm of identical timeout attempts from every Proton workflow
+- a canary probe now decides whether the shared bridge has recovered before normal polling resumes
 - one account timeout no longer aborts the whole multi-account polling cycle
 - legacy credentials saved with the original `20s / concurrency 3` defaults are upgraded automatically at runtime to safer `45s / concurrency 1` behavior
-- when Tor `ControlPort` is available, repeated Proton timeouts can request a global `NEWNYM` without restarting containers
-- when Tor `ControlPort` is unavailable, the node falls back to limited recovery mode and logs the reason at startup
 
 Transient IMAP errors are logged and skipped instead of forcing n8n to reactivate the whole workflow. This is designed to reduce ghost trigger instances and runaway duplicate deliveries.
 
@@ -85,25 +87,18 @@ The next account starts as soon as one active slot finishes. There is no fixed a
 
 The goal is to reduce synchronized timeout storms against one shared `hydroxide:1143`.
 
-## Tor Recovery Environment
+## Shared bridge behavior
 
-If your `n8n` stack already has Tor `ControlPort` configured for the Mailo node, Proton can reuse the same environment automatically.
+This package assumes one shared `hydroxide:1143` service can become unhealthy if too many Proton workflows hit it at once.
 
-Recognized env vars:
+To keep the bridge calmer:
 
-- `PROTON_TOR_CONTROL_HOST`
-- `PROTON_TOR_CONTROL_PORT`
-- `PROTON_TOR_CONTROL_PASSWORD`
-- `PROTON_TOR_CONTROL_COOKIE_PATH`
-- `PROTON_TOR_CONTROL_TIMEOUT_MS`
-- `PROTON_TOR_RECOVERY_FAILURE_THRESHOLD`
-- `PROTON_TOR_RECOVERY_COOLDOWN_MS`
+- only one real IMAP login/openBox flow is active per bridge at a time
+- duplicate poll requests for the same mailbox are collapsed
+- when the bridge times out, the node enters a short bridge cooldown instead of immediately hammering `1143` again
+- one canary IMAP probe decides when the bridge is healthy enough to resume normal polling
 
-Fallback compatibility:
-
-- if the `PROTON_TOR_*` variables are not set, the node also checks the existing `MAILO_TOR_*` variables
-
-That means a stack already prepared for Mailo recovery usually does not need extra compose changes for Proton.
+This v1 does **not** auto-restart `hydroxide`.
 
 ## Installing in n8n
 
