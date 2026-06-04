@@ -70,6 +70,7 @@ interface BridgeState {
 	lastError?: string;
 	lastStatus?: BridgeStatusSnapshot['status'];
 	lastStatusMessage?: string;
+	recentBridgeErrorLabels: Set<string>;
 }
 
 const DEFAULT_BRIDGE_COOLDOWN_MS = 30_000;
@@ -89,6 +90,7 @@ function getBridgeState(bridgeKey: string): BridgeState {
 			cooldownUntil: 0,
 			probeDueAt: 0,
 			probeInFlight: false,
+			recentBridgeErrorLabels: new Set(),
 		};
 		bridgeStates.set(bridgeKey, state);
 	}
@@ -126,6 +128,15 @@ function isBridgeLevelError(error: unknown): boolean {
 		'connection closed unexpectedly',
 		'socket closed',
 		'not connected',
+	].some((needle) => message.includes(needle));
+}
+
+function isGlobalBridgeOutageError(error: unknown): boolean {
+	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+	return [
+		'econnrefused',
+		'not connected',
+		'socket closed',
 	].some((needle) => message.includes(needle));
 }
 
@@ -254,6 +265,8 @@ async function maybeProbeBridge(
 		state.bridgeFailures += 1;
 		state.cooldownUntil = Date.now() + DEFAULT_BRIDGE_COOLDOWN_MS;
 		state.probeDueAt = state.cooldownUntil;
+		state.probe = undefined;
+		state.probeLabel = undefined;
 		logStateOnce(
 			bridgeKey,
 			state,
@@ -289,16 +302,17 @@ async function pumpBridgeQueue(bridgeKey: string, state: BridgeState, gapMs: num
 			const startedAt = Date.now();
 
 			try {
-				if (task.probe) {
-					state.probe = task.probe;
-					state.probeLabel = task.accountLabel;
-				}
-
 				const value = await task.run();
 				state.bridgeFailures = 0;
 				state.cooldownUntil = 0;
 				state.probeDueAt = 0;
 				state.lastError = undefined;
+				state.recentBridgeErrorLabels.clear();
+
+				if (task.probe) {
+					state.probe = task.probe;
+					state.probeLabel = task.accountLabel;
+				}
 
 				logStateOnce(
 					bridgeKey,
@@ -319,8 +333,25 @@ async function pumpBridgeQueue(bridgeKey: string, state: BridgeState, gapMs: num
 				});
 			} catch (error) {
 				if (isBridgeLevelError(error)) {
-					state.bridgeFailures += 1;
 					state.lastError = error instanceof Error ? error.message : String(error);
+					state.recentBridgeErrorLabels.add(task.accountLabel);
+
+					if (!isGlobalBridgeOutageError(error) && state.recentBridgeErrorLabels.size < 3) {
+						console.warn(
+							`Proton Hydroxide bridge "${bridgeKey}" account "${task.accountLabel}" [${task.mailbox}] timed out; continuing with the remaining bridge queue (recentBridgeErrorAccounts=${state.recentBridgeErrorLabels.size}/3).`,
+						);
+						task.resolve({
+							kind: 'bridge-error',
+							durationMs: Date.now() - startedAt,
+							bridgeFailures: state.bridgeFailures,
+							queueDepth: getQueueDepth(state),
+							coalescedRequests: state.coalescedRequests,
+							reason: state.lastError,
+						});
+						continue;
+					}
+
+					state.bridgeFailures += 1;
 					state.cooldownUntil = Date.now() + cooldownMs;
 					state.probeDueAt = state.cooldownUntil;
 					logStateOnce(
