@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-proton-hydroxide",
-  "version": "0.1.2",
+  "version": "0.1.4",
   "description": "Stable polling trigger and IMAP actions for Proton via Hydroxide in n8n",
   "keywords": [
     "n8n-community-node-package",

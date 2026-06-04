@@ -66,7 +66,7 @@ function drainQueueToCooldown(bridgeKey, state, reason) {
     }
     logStateOnce(bridgeKey, state, 'cooldown', `entered cooldown for ${Math.round((state.cooldownUntil - Date.now()) / 1000)}s after bridge timeout (bridgeFailures=${state.bridgeFailures}/1, queueDepth=${getQueueDepth(state)}, coalescedRequests=${state.coalescedRequests}).`);
 }
-async function maybeProbeBridge(bridgeKey, state) {
+async function maybeProbeBridge(bridgeKey, state, fallbackProbe, fallbackLabel) {
     if (!state.probeDueAt || state.probeDueAt > Date.now()) {
         return state.cooldownUntil <= Date.now();
     }
@@ -93,6 +93,30 @@ async function maybeProbeBridge(bridgeKey, state) {
     }
     catch (error) {
         state.lastError = error instanceof Error ? error.message : String(error);
+        // Avoid turning one flaky account into a single point of failure for the whole bridge.
+        // If the current canary account fails but the live request gives us another probe
+        // candidate, try that candidate once before keeping the bridge in cooldown.
+        if (fallbackProbe &&
+            fallbackLabel &&
+            fallbackLabel !== state.probeLabel) {
+            logStateOnce(bridgeKey, state, 'recovering', `primary canary "${state.probeLabel ?? 'unknown'}" failed; trying fallback canary "${fallbackLabel}".`);
+            try {
+                await fallbackProbe();
+                state.bridgeFailures = 0;
+                state.cooldownUntil = 0;
+                state.probeDueAt = 0;
+                state.coalescedRequests = 0;
+                state.lastError = undefined;
+                state.probe = fallbackProbe;
+                state.probeLabel = fallbackLabel;
+                logStateOnce(bridgeKey, state, 'recovered', `recovered by fallback canary probe using "${fallbackLabel}".`);
+                return true;
+            }
+            catch (fallbackError) {
+                const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+                state.lastError = `${state.lastError}; fallback ${fallbackLabel}: ${fallbackMessage}`;
+            }
+        }
         state.bridgeFailures += 1;
         state.cooldownUntil = Date.now() + DEFAULT_BRIDGE_COOLDOWN_MS;
         state.probeDueAt = state.cooldownUntil;
@@ -173,7 +197,7 @@ async function scheduleBridgeTask(options) {
     const state = getBridgeState(options.bridgeKey);
     const gapMs = Math.max(0, Number(options.gapMs ?? DEFAULT_BRIDGE_GAP_MS));
     const cooldownMs = Math.max(5_000, Number(options.cooldownMs ?? DEFAULT_BRIDGE_COOLDOWN_MS));
-    if (!(await maybeProbeBridge(options.bridgeKey, state))) {
+    if (!(await maybeProbeBridge(options.bridgeKey, state, options.probe, options.accountLabel))) {
         return {
             kind: 'cooldown',
             bridgeFailures: state.bridgeFailures,

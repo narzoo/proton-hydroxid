@@ -12,4 +12,6 @@ nodes
 scripts
 index.ts
 tsconfig.json
+!dist
+!dist/**
 n8n-nodes-proton-hydroxide-*.tgz
