@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-proton-hydroxide",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Stable polling trigger and IMAP actions for Proton via Hydroxide in n8n",
   "keywords": [
     "n8n-community-node-package",
@@ -43,14 +43,14 @@
   },
   "dependencies": {
     "@n8n/imap": "0.16.0",
-    "mailparser": "^3.9.3"
+    "mailparser": "^3.9.3",
+    "n8n-workflow": "^2.15.0"
   },
   "devDependencies": {
     "@types/mailparser": "^3.4.6",
     "@types/node": "^25.6.0",
     "n8n-core": "^2.16.1",
     "n8n-node-dev": "^1.121.16",
-    "n8n-workflow": "^2.15.0",
     "typescript": "^5.9.3"
   },
   "engines": {
