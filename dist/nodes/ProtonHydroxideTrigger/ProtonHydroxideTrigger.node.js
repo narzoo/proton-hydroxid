@@ -5,6 +5,7 @@ const n8n_workflow_1 = require("n8n-workflow");
 const credentialTest_1 = require("../shared/credentialTest");
 const formatters_1 = require("../shared/formatters");
 const bridgeScheduler_1 = require("../shared/bridgeScheduler");
+const accountHealthStore_1 = require("../shared/accountHealthStore");
 const protonHydroxideTransport_1 = require("../shared/protonHydroxideTransport");
 function formatPollingError(error) {
     return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
@@ -182,17 +183,31 @@ class ProtonHydroxideTrigger {
             try {
                 const cycleStats = {
                     executed: 0,
+                    items: 0,
                     coalesced: 0,
                     cooldown: 0,
                     bridgeErrors: 0,
                     authIssues: 0,
+                    quarantined: 0,
                 };
-                const resultGroups = await (0, protonHydroxideTransport_1.mapWithConcurrency)(accounts, normalized.hydroxide.concurrencyLimit, async (accountContext) => {
+                (0, accountHealthStore_1.heartbeatAccountHealthMonitor)();
+                await (0, protonHydroxideTransport_1.mapWithConcurrency)(accounts, normalized.hydroxide.concurrencyLimit, async (accountContext) => {
                     if (isClosed) {
-                        return [];
+                        return;
                     }
                     const accountLabel = accountContext.account.label || accountContext.account.username;
                     const dedupeKey = `${nodeInstanceKey}::${accountContext.accountKey}::${mailbox.toUpperCase()}`;
+                    const healthIdentity = {
+                        bridgeKey,
+                        account: accountContext.account.username,
+                        label: accountLabel,
+                        password: accountContext.account.password,
+                    };
+                    const attemptDecision = (0, accountHealthStore_1.shouldAttemptAccount)(healthIdentity);
+                    if (!attemptDecision.allowed) {
+                        cycleStats.quarantined += 1;
+                        return;
+                    }
                     try {
                         const scheduled = await (0, bridgeScheduler_1.scheduleBridgeTask)({
                             bridgeKey,
@@ -238,40 +253,43 @@ class ProtonHydroxideTrigger {
                         });
                         if (scheduled.kind === 'executed') {
                             cycleStats.executed += 1;
-                            return scheduled.value;
+                            (0, accountHealthStore_1.recordAccountSuccess)(healthIdentity);
+                            if (!isClosed && scheduled.value.length) {
+                                cycleStats.items += scheduled.value.length;
+                                this.emit([scheduled.value]);
+                            }
+                            return;
                         }
                         if (scheduled.kind === 'coalesced') {
                             cycleStats.coalesced += 1;
-                            return [];
+                            return;
                         }
                         if (scheduled.kind === 'bridge-error') {
                             cycleStats.bridgeErrors += 1;
-                            return [];
+                            return;
                         }
                         cycleStats.cooldown += 1;
-                        return [];
+                        return;
                     }
                     catch (error) {
                         if (isAccountAuthIssue(error)) {
                             cycleStats.authIssues += 1;
-                            console.warn(`Proton Hydroxide Trigger "${this.getNode().name}" account auth issue for "${accountLabel}" mailbox "${mailbox}": ${formatPollingError(error)}`);
-                            return [];
+                            const health = (0, accountHealthStore_1.recordAccountAuthFailure)(healthIdentity, error);
+                            console.warn(`Proton Hydroxide Trigger "${this.getNode().name}" account auth issue for "${accountLabel}" mailbox "${mailbox}" (failures=${health.consecutiveFailures}/5, status=${health.status}${health.nextRetryAt ? `, nextRetryAt=${health.nextRetryAt}` : ''}): ${formatPollingError(error)}`);
+                            return;
                         }
                         console.warn(`Proton Hydroxide Trigger "${this.getNode().name}" account "${accountLabel}" mailbox "${mailbox}" polling skipped: ${formatPollingError(error)}`);
-                        return [];
+                        return;
                     }
                 });
-                const flatItems = resultGroups.flat();
-                if (!isClosed && flatItems.length) {
-                    this.emit([flatItems]);
-                }
                 const bridgeStatus = (0, bridgeScheduler_1.getBridgeStatusSnapshot)(bridgeKey);
-                if (flatItems.length > 0 ||
+                if (cycleStats.items > 0 ||
                     cycleStats.coalesced > 0 ||
                     cycleStats.cooldown > 0 ||
                     cycleStats.bridgeErrors > 0 ||
-                    cycleStats.authIssues > 0) {
-                    console.info(`Proton Hydroxide Trigger "${this.getNode().name}" cycle summary [items=${flatItems.length}, executed=${cycleStats.executed}, coalesced=${cycleStats.coalesced}, cooldown=${cycleStats.cooldown}, bridgeErrors=${cycleStats.bridgeErrors}, authIssues=${cycleStats.authIssues}, bridgeStatus=${bridgeStatus.status}, bridgeFailures=${bridgeStatus.bridgeFailures}/1, queueDepth=${bridgeStatus.queueDepth}, coalescedRequests=${bridgeStatus.coalescedRequests}]`);
+                    cycleStats.authIssues > 0 ||
+                    cycleStats.quarantined > 0) {
+                    console.info(`Proton Hydroxide Trigger "${this.getNode().name}" cycle summary [items=${cycleStats.items}, executed=${cycleStats.executed}, coalesced=${cycleStats.coalesced}, cooldown=${cycleStats.cooldown}, bridgeErrors=${cycleStats.bridgeErrors}, authIssues=${cycleStats.authIssues}, quarantined=${cycleStats.quarantined}, bridgeStatus=${bridgeStatus.status}, bridgeFailures=${bridgeStatus.bridgeFailures}/1, queueDepth=${bridgeStatus.queueDepth}, coalescedRequests=${bridgeStatus.coalescedRequests}]`);
                 }
             }
             catch (error) {

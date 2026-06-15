@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-proton-hydroxide",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Stable polling trigger and IMAP actions for Proton via Hydroxide in n8n",
   "keywords": [
     "n8n-community-node-package",
@@ -29,6 +29,7 @@
     "build": "npm run clean && tsc -p tsconfig.json",
     "dev": "n8n-node-dev build --watch --no-copy",
     "smoke:test": "npm run build && node scripts/smoke-test.js",
+    "health:test": "npm run build && node scripts/account-health-test.js",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build"
   },
