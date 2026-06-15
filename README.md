@@ -23,6 +23,7 @@ The optional host-side notifier is available at
 `ops/proton-health-notify.py`. It sends new quarantine, recovery, stale-monitor,
 and six-hour reminder messages to a Mattermost incoming webhook. Configure it
 using `ops/proton-health-notify.env.example`; never commit the real webhook URL.
+Set `MATTERMOST_CHANNEL` when the webhook must override its default channel.
 
 ## What is included
 

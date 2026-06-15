@@ -24,6 +24,7 @@ NOTIFIED_FILE = Path(
 )
 LOCK_FILE = Path(os.environ.get("PROTON_HEALTH_LOCK_FILE", "/run/proton-health-notify.lock"))
 WEBHOOK_URL = os.environ.get("MATTERMOST_WEBHOOK_URL", "").strip()
+MATTERMOST_CHANNEL = os.environ.get("MATTERMOST_CHANNEL", "").strip()
 REMINDER_SECONDS = int(os.environ.get("PROTON_HEALTH_REMINDER_SECONDS", "21600"))
 STALE_SECONDS = int(os.environ.get("PROTON_HEALTH_STALE_SECONDS", "900"))
 
@@ -63,9 +64,12 @@ def atomic_write(path, value):
 
 
 def post_message(text):
+    payload = {"text": text}
+    if MATTERMOST_CHANNEL:
+        payload["channel"] = MATTERMOST_CHANNEL
     request = urllib.request.Request(
         WEBHOOK_URL,
-        data=json.dumps({"text": text}).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
