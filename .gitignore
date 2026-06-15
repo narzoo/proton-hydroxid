@@ -4,4 +4,6 @@ node_modules/
 .n8n/
 .vscode/
 .DS_Store
+__pycache__/
+*.pyc
 CODEX.md
