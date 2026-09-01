@@ -51,7 +51,7 @@ interface AccountHealthDocument {
 
 export interface AccountHealthEvent {
 	eventId: string;
-	type: 'quarantined' | 'recovered' | 'bridge_timeout' | 'bridge_cooldown';
+	type: 'quarantined' | 'recovered' | 'bridge_timeout' | 'bridge_cooldown' | 'bridge_recovered';
 	accountKey?: string;
 	account?: string;
 	label?: string;
@@ -94,6 +94,14 @@ export interface BridgeTimeoutHealthEventInput {
 	bridgeFailures: number;
 	queueDepth: number;
 	coalescedRequests: number;
+}
+
+export interface BridgeRecoveryHealthEventInput {
+	bridgeKey: string;
+	nodeName: string;
+	accountLabel: string;
+	mailbox: string;
+	downtimeMs: number;
 }
 
 function getHealthFilePath(): string {
@@ -455,6 +463,27 @@ export function recordBridgeTimeoutHealthEvent(input: BridgeTimeoutHealthEventIn
 		reason: input.reason,
 		createdAt: timestamp,
 		notifyAfter: timestamp,
+	});
+	writeDocument(document);
+}
+
+export function recordBridgeRecoveryHealthEvent(input: BridgeRecoveryHealthEventInput): void {
+	const document = readDocument();
+	const now = new Date().toISOString();
+	const eventId = `${createHash('sha256')
+		.update(`${input.bridgeKey}\0${input.nodeName}\0${input.accountLabel}\0${input.mailbox}`)
+		.digest('hex')}:bridge_recovered:${now}`;
+
+	appendEvent(document, {
+		eventId,
+		type: 'bridge_recovered',
+		bridge: input.bridgeKey,
+		nodeName: input.nodeName,
+		label: input.accountLabel,
+		mailbox: input.mailbox,
+		reason: `Verified IMAP recovery after ${Math.max(0, Math.round(input.downtimeMs / 1000))} seconds of bridge cooldown.`,
+		createdAt: now,
+		notifyAfter: now,
 	});
 	writeDocument(document);
 }

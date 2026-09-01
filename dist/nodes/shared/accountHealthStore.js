@@ -5,6 +5,7 @@ exports.shouldAttemptAccount = shouldAttemptAccount;
 exports.recordAccountAuthFailure = recordAccountAuthFailure;
 exports.recordAccountSuccess = recordAccountSuccess;
 exports.recordBridgeTimeoutHealthEvent = recordBridgeTimeoutHealthEvent;
+exports.recordBridgeRecoveryHealthEvent = recordBridgeRecoveryHealthEvent;
 exports.resetAccountHealthStoreForTests = resetAccountHealthStoreForTests;
 const node_crypto_1 = require("node:crypto");
 const node_fs_1 = require("node:fs");
@@ -324,6 +325,25 @@ function recordBridgeTimeoutHealthEvent(input) {
         reason: input.reason,
         createdAt: timestamp,
         notifyAfter: timestamp,
+    });
+    writeDocument(document);
+}
+function recordBridgeRecoveryHealthEvent(input) {
+    const document = readDocument();
+    const now = new Date().toISOString();
+    const eventId = `${(0, node_crypto_1.createHash)('sha256')
+        .update(`${input.bridgeKey}\0${input.nodeName}\0${input.accountLabel}\0${input.mailbox}`)
+        .digest('hex')}:bridge_recovered:${now}`;
+    appendEvent(document, {
+        eventId,
+        type: 'bridge_recovered',
+        bridge: input.bridgeKey,
+        nodeName: input.nodeName,
+        label: input.accountLabel,
+        mailbox: input.mailbox,
+        reason: `Verified IMAP recovery after ${Math.max(0, Math.round(input.downtimeMs / 1000))} seconds of bridge cooldown.`,
+        createdAt: now,
+        notifyAfter: now,
     });
     writeDocument(document);
 }

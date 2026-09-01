@@ -123,6 +123,14 @@ def event_message(event):
             f"- Downtime: `{duration_text(parse_time(event.get('quarantinedAt')), parse_time(event.get('recoveredAt')))}`\n"
             "- INBOX and Spam polling resumed automatically."
         )
+    if event.get("type") == "bridge_recovered":
+        return (
+            "#### RECOVERED: Proton bridge verified operational\n"
+            f"- Bridge: `{event.get('bridge', 'unknown')}`\n"
+            f"- Verified by: `{event.get('nodeName', 'unknown')}` -> `{event.get('label', 'unknown')}` [{event.get('mailbox', 'unknown')}]\n"
+            f"- Check: `{event.get('reason', 'successful IMAP poll')}`\n"
+            "- The recovery is confirmed by IMAP login and mailbox listing, not only by a container restart."
+        )
     code = event.get("reasonCode") or "unknown"
     next_retry = event.get("nextRetryAt") or "scheduled automatically"
     return (

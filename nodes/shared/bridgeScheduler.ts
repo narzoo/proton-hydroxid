@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { recordBridgeTimeoutHealthEvent } from './accountHealthStore';
+import { recordBridgeRecoveryHealthEvent, recordBridgeTimeoutHealthEvent } from './accountHealthStore';
 
 export interface ScheduledBridgeTaskOptions<T> {
 	bridgeKey: string;
@@ -69,6 +69,10 @@ interface BridgeState {
 	probeInFlight: boolean;
 	probe?: () => Promise<void>;
 	probeLabel?: string;
+	probeNodeName?: string;
+	probeMailbox?: string;
+	bridgeOutageStartedAt?: number;
+	bridgeRecoveryPending: boolean;
 	lastError?: string;
 	lastStatus?: BridgeStatusSnapshot['status'];
 	lastStatusMessage?: string;
@@ -97,11 +101,28 @@ function getBridgeState(bridgeKey: string): BridgeState {
 			probeDueAt: 0,
 			probeInFlight: false,
 			recentBridgeErrorLabels: new Map(),
+			bridgeRecoveryPending: false,
 		};
 		bridgeStates.set(bridgeKey, state);
 	}
 
 	return state;
+}
+
+function markBridgeOutage(state: BridgeState): void {
+	state.bridgeOutageStartedAt ??= Date.now();
+	state.bridgeRecoveryPending = true;
+}
+
+function recordVerifiedRecovery(bridgeKey: string, state: BridgeState, nodeName: string, accountLabel: string, mailbox: string): void {
+	if (!state.bridgeRecoveryPending) return;
+	try {
+		recordBridgeRecoveryHealthEvent({ bridgeKey, nodeName, accountLabel, mailbox, downtimeMs: Date.now() - (state.bridgeOutageStartedAt ?? Date.now()) });
+	} catch (error) {
+		console.warn(`Proton Hydroxide bridge "${bridgeKey}" could not write recovery health event: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	state.bridgeRecoveryPending = false;
+	state.bridgeOutageStartedAt = undefined;
 }
 
 function pruneRecentBridgeErrorLabels(state: BridgeState, now = Date.now()): void {
@@ -257,6 +278,7 @@ async function maybeProbeBridge(
 
 	try {
 		await state.probe();
+		recordVerifiedRecovery(bridgeKey, state, state.probeNodeName ?? 'unknown', state.probeLabel ?? 'unknown', state.probeMailbox ?? 'unknown');
 		state.bridgeFailures = 0;
 		state.cooldownUntil = 0;
 		state.probeDueAt = 0;
@@ -290,6 +312,7 @@ async function maybeProbeBridge(
 
 			try {
 				await fallbackProbe();
+				recordVerifiedRecovery(bridgeKey, state, 'unknown', fallbackLabel, 'unknown');
 				state.bridgeFailures = 0;
 				state.cooldownUntil = 0;
 				state.probeDueAt = 0;
@@ -362,7 +385,10 @@ async function pumpBridgeQueue(bridgeKey: string, state: BridgeState, gapMs: num
 				if (task.probe) {
 					state.probe = task.probe;
 					state.probeLabel = task.accountLabel;
+					state.probeNodeName = task.nodeName;
+					state.probeMailbox = task.mailbox;
 				}
+				recordVerifiedRecovery(bridgeKey, state, task.nodeName, task.accountLabel, task.mailbox);
 
 				logStateOnce(
 					bridgeKey,
@@ -403,6 +429,7 @@ async function pumpBridgeQueue(bridgeKey: string, state: BridgeState, gapMs: num
 					}
 
 					state.bridgeFailures += 1;
+					markBridgeOutage(state);
 					state.cooldownUntil = Date.now() + cooldownMs;
 					state.probeDueAt = state.cooldownUntil;
 					recordBridgeTimeoutEvent(bridgeKey, state, task, 'cooldown');
