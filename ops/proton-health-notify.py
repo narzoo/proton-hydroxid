@@ -185,6 +185,11 @@ def main():
                 continue
             if event_id in state["events"]:
                 continue
+            # Individual account timeouts are diagnostic noise during a bridge outage.
+            # The corresponding bridge_cooldown event is the single actionable alert.
+            if event.get("type") == "bridge_timeout":
+                state["events"][event_id] = now.isoformat()
+                continue
             post_message(event_message(event))
             state["events"][event_id] = now.isoformat()
             if event.get("type") == "quarantined" and event.get("accountKey"):
