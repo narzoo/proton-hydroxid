@@ -3,8 +3,10 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.scheduleBridgeTask = scheduleBridgeTask;
 exports.getBridgeStatusSnapshot = getBridgeStatusSnapshot;
 const promises_1 = require("node:timers/promises");
+const accountHealthStore_1 = require("./accountHealthStore");
 const DEFAULT_BRIDGE_COOLDOWN_MS = 30_000;
 const DEFAULT_BRIDGE_GAP_MS = 750;
+const DEFAULT_RECENT_BRIDGE_ERROR_WINDOW_MS = Math.max(1_000, Number(process.env.PROTON_BRIDGE_ERROR_WINDOW_MS ?? 2 * 60_000));
 const bridgeStates = new Map();
 function getBridgeState(bridgeKey) {
     let state = bridgeStates.get(bridgeKey);
@@ -18,11 +20,26 @@ function getBridgeState(bridgeKey) {
             cooldownUntil: 0,
             probeDueAt: 0,
             probeInFlight: false,
-            recentBridgeErrorLabels: new Set(),
+            recentBridgeErrorLabels: new Map(),
         };
         bridgeStates.set(bridgeKey, state);
     }
     return state;
+}
+function pruneRecentBridgeErrorLabels(state, now = Date.now()) {
+    for (const [label, timestamp] of state.recentBridgeErrorLabels.entries()) {
+        if (now - timestamp > DEFAULT_RECENT_BRIDGE_ERROR_WINDOW_MS) {
+            state.recentBridgeErrorLabels.delete(label);
+        }
+    }
+}
+function markRecentBridgeError(state, accountLabel, now = Date.now()) {
+    pruneRecentBridgeErrorLabels(state, now);
+    state.recentBridgeErrorLabels.set(accountLabel, now);
+    return state.recentBridgeErrorLabels.size;
+}
+function clearBridgeErrorHistory(state) {
+    state.recentBridgeErrorLabels.clear();
 }
 function getQueueDepth(state) {
     return state.queueOrder.length + (state.running ? 1 : 0);
@@ -75,6 +92,25 @@ function drainQueueToCooldown(bridgeKey, state, reason) {
     }
     logStateOnce(bridgeKey, state, 'cooldown', `entered cooldown for ${Math.round((state.cooldownUntil - Date.now()) / 1000)}s after bridge timeout (bridgeFailures=${state.bridgeFailures}/1, queueDepth=${getQueueDepth(state)}, coalescedRequests=${state.coalescedRequests}).`);
 }
+function recordBridgeTimeoutEvent(bridgeKey, state, task, kind) {
+    try {
+        (0, accountHealthStore_1.recordBridgeTimeoutHealthEvent)({
+            bridgeKey,
+            nodeName: task.nodeName,
+            accountLabel: task.accountLabel,
+            mailbox: task.mailbox,
+            reason: state.lastError || 'Bridge timeout',
+            kind,
+            bridgeFailures: state.bridgeFailures,
+            queueDepth: getQueueDepth(state),
+            coalescedRequests: state.coalescedRequests,
+        });
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`Proton Hydroxide bridge "${bridgeKey}" could not write timeout health event: ${message}`);
+    }
+}
 async function maybeProbeBridge(bridgeKey, state, fallbackProbe, fallbackLabel) {
     if (!state.probeDueAt || state.probeDueAt > Date.now()) {
         return state.cooldownUntil <= Date.now();
@@ -97,6 +133,7 @@ async function maybeProbeBridge(bridgeKey, state, fallbackProbe, fallbackLabel) 
         state.probeDueAt = 0;
         state.coalescedRequests = 0;
         state.lastError = undefined;
+        clearBridgeErrorHistory(state);
         logStateOnce(bridgeKey, state, 'recovered', `recovered by canary probe${state.probeLabel ? ` using "${state.probeLabel}"` : ''}.`);
         return true;
     }
@@ -116,6 +153,7 @@ async function maybeProbeBridge(bridgeKey, state, fallbackProbe, fallbackLabel) 
                 state.probeDueAt = 0;
                 state.coalescedRequests = 0;
                 state.lastError = undefined;
+                clearBridgeErrorHistory(state);
                 state.probe = fallbackProbe;
                 state.probeLabel = fallbackLabel;
                 logStateOnce(bridgeKey, state, 'recovered', `recovered by fallback canary probe using "${fallbackLabel}".`);
@@ -161,7 +199,7 @@ async function pumpBridgeQueue(bridgeKey, state, gapMs, cooldownMs) {
                 state.cooldownUntil = 0;
                 state.probeDueAt = 0;
                 state.lastError = undefined;
-                state.recentBridgeErrorLabels.clear();
+                clearBridgeErrorHistory(state);
                 if (task.probe) {
                     state.probe = task.probe;
                     state.probeLabel = task.accountLabel;
@@ -179,9 +217,10 @@ async function pumpBridgeQueue(bridgeKey, state, gapMs, cooldownMs) {
             catch (error) {
                 if (isBridgeLevelError(error)) {
                     state.lastError = error instanceof Error ? error.message : String(error);
-                    state.recentBridgeErrorLabels.add(task.accountLabel);
-                    if (!isGlobalBridgeOutageError(error) && state.recentBridgeErrorLabels.size < 3) {
-                        console.warn(`Proton Hydroxide bridge "${bridgeKey}" account "${task.accountLabel}" [${task.mailbox}] timed out; continuing with the remaining bridge queue (recentBridgeErrorAccounts=${state.recentBridgeErrorLabels.size}/3).`);
+                    const recentBridgeErrorAccounts = markRecentBridgeError(state, task.accountLabel);
+                    if (!isGlobalBridgeOutageError(error) && recentBridgeErrorAccounts < 3) {
+                        recordBridgeTimeoutEvent(bridgeKey, state, task, 'timeout');
+                        console.warn(`Proton Hydroxide bridge "${bridgeKey}" account "${task.accountLabel}" [${task.mailbox}] timed out; continuing with the remaining bridge queue (recentBridgeErrorAccounts=${recentBridgeErrorAccounts}/3, windowMs=${DEFAULT_RECENT_BRIDGE_ERROR_WINDOW_MS}).`);
                         task.resolve({
                             kind: 'bridge-error',
                             durationMs: Date.now() - startedAt,
@@ -195,6 +234,7 @@ async function pumpBridgeQueue(bridgeKey, state, gapMs, cooldownMs) {
                     state.bridgeFailures += 1;
                     state.cooldownUntil = Date.now() + cooldownMs;
                     state.probeDueAt = state.cooldownUntil;
+                    recordBridgeTimeoutEvent(bridgeKey, state, task, 'cooldown');
                     logStateOnce(bridgeKey, state, 'suspect', `marked suspect after ${task.nodeName} -> ${task.accountLabel} [${task.mailbox}] failed with bridge error: ${state.lastError}`);
                     task.resolve({
                         kind: 'bridge-error',

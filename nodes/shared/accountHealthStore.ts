@@ -13,6 +13,7 @@ const FAILURE_THRESHOLD = 5;
 const STARTUP_GRACE_MS = 10 * 60_000;
 const RETRY_DELAYS_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
 const RETRY_LEASE_MS = 2 * 60_000;
+const BRIDGE_EVENT_BUCKET_MS = 15 * 60_000;
 const processStartedAt = Date.now();
 
 export type AccountHealthStatus = 'pending' | 'quarantined' | 'recovered';
@@ -50,11 +51,16 @@ interface AccountHealthDocument {
 
 export interface AccountHealthEvent {
 	eventId: string;
-	type: 'quarantined' | 'recovered';
-	accountKey: string;
-	account: string;
-	label: string;
+	type: 'quarantined' | 'recovered' | 'bridge_timeout' | 'bridge_cooldown';
+	accountKey?: string;
+	account?: string;
+	label?: string;
 	bridge: string;
+	nodeName?: string;
+	mailbox?: string;
+	bridgeFailures?: number;
+	queueDepth?: number;
+	coalescedRequests?: number;
 	reasonCode?: string;
 	reason: string;
 	createdAt: string;
@@ -76,6 +82,18 @@ export interface AccountAttemptDecision {
 	status: AccountHealthStatus | 'healthy';
 	reason?: string;
 	nextRetryAt?: string;
+}
+
+export interface BridgeTimeoutHealthEventInput {
+	bridgeKey: string;
+	nodeName: string;
+	accountLabel: string;
+	mailbox: string;
+	reason: string;
+	kind: 'timeout' | 'cooldown';
+	bridgeFailures: number;
+	queueDepth: number;
+	coalescedRequests: number;
 }
 
 function getHealthFilePath(): string {
@@ -176,6 +194,18 @@ function extractReason(error: unknown): { code?: string; reason: string } {
 
 function retryDelay(retryAttempt: number): number {
 	return RETRY_DELAYS_MS[Math.min(Math.max(retryAttempt, 0), RETRY_DELAYS_MS.length - 1)];
+}
+
+function bridgeEventBucket(now: number): number {
+	return Math.floor(now / BRIDGE_EVENT_BUCKET_MS) * BRIDGE_EVENT_BUCKET_MS;
+}
+
+function bridgeEventKey(input: BridgeTimeoutHealthEventInput): string {
+	return createHash('sha256')
+		.update(
+			`${input.bridgeKey}\0${input.nodeName}\0${input.accountLabel}\0${input.mailbox}\0${input.kind}`,
+		)
+		.digest('hex');
 }
 
 export function heartbeatAccountHealthMonitor(): void {
@@ -401,6 +431,32 @@ export function recordAccountSuccess(
 	});
 	writeDocument(document);
 	return recovered;
+}
+
+export function recordBridgeTimeoutHealthEvent(input: BridgeTimeoutHealthEventInput): void {
+	const document = readDocument();
+	const now = Date.now();
+	const timestamp = new Date(now).toISOString();
+	const eventKey = bridgeEventKey(input);
+	const bucket = bridgeEventBucket(now);
+	const type = input.kind === 'cooldown' ? 'bridge_cooldown' : 'bridge_timeout';
+	const eventId = `${eventKey}:${type}:${new Date(bucket).toISOString()}`;
+
+	appendEvent(document, {
+		eventId,
+		type,
+		bridge: input.bridgeKey,
+		nodeName: input.nodeName,
+		label: input.accountLabel,
+		mailbox: input.mailbox,
+		bridgeFailures: input.bridgeFailures,
+		queueDepth: input.queueDepth,
+		coalescedRequests: input.coalescedRequests,
+		reason: input.reason,
+		createdAt: timestamp,
+		notifyAfter: timestamp,
+	});
+	writeDocument(document);
 }
 
 export function resetAccountHealthStoreForTests(): void {

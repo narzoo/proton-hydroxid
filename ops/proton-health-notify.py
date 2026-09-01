@@ -98,6 +98,23 @@ def duration_text(start, end):
 def event_message(event):
     account = event.get("account") or event.get("label") or "unknown"
     label = event.get("label") or account
+    event_type = event.get("type")
+    if event_type in ("bridge_timeout", "bridge_cooldown"):
+        title = (
+            "#### ALERT: Proton bridge entered cooldown"
+            if event_type == "bridge_cooldown"
+            else "#### WARNING: Proton bridge account timeout"
+        )
+        return (
+            f"{title}\n"
+            f"- Bridge: `{event.get('bridge', 'unknown')}`\n"
+            f"- Node: `{event.get('nodeName', 'unknown')}`\n"
+            f"- Account: `{label}`\n"
+            f"- Mailbox: `{event.get('mailbox', 'unknown')}`\n"
+            f"- Bridge failures: `{event.get('bridgeFailures', 'unknown')}`\n"
+            f"- Queue depth: `{event.get('queueDepth', 'unknown')}`\n"
+            f"- Reason: `{event.get('reason', 'unknown')}`"
+        )
     if event.get("type") == "recovered":
         return (
             "#### RECOVERED: Proton account operational\n"

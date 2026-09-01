@@ -23,11 +23,16 @@ export interface AccountHealthRecord {
 }
 export interface AccountHealthEvent {
     eventId: string;
-    type: 'quarantined' | 'recovered';
-    accountKey: string;
-    account: string;
-    label: string;
+    type: 'quarantined' | 'recovered' | 'bridge_timeout' | 'bridge_cooldown';
+    accountKey?: string;
+    account?: string;
+    label?: string;
     bridge: string;
+    nodeName?: string;
+    mailbox?: string;
+    bridgeFailures?: number;
+    queueDepth?: number;
+    coalescedRequests?: number;
     reasonCode?: string;
     reason: string;
     createdAt: string;
@@ -48,8 +53,20 @@ export interface AccountAttemptDecision {
     reason?: string;
     nextRetryAt?: string;
 }
+export interface BridgeTimeoutHealthEventInput {
+    bridgeKey: string;
+    nodeName: string;
+    accountLabel: string;
+    mailbox: string;
+    reason: string;
+    kind: 'timeout' | 'cooldown';
+    bridgeFailures: number;
+    queueDepth: number;
+    coalescedRequests: number;
+}
 export declare function heartbeatAccountHealthMonitor(): void;
 export declare function shouldAttemptAccount(identity: AccountHealthIdentity): AccountAttemptDecision;
 export declare function recordAccountAuthFailure(identity: AccountHealthIdentity, error: unknown): AccountHealthRecord;
 export declare function recordAccountSuccess(identity: AccountHealthIdentity): AccountHealthRecord | undefined;
+export declare function recordBridgeTimeoutHealthEvent(input: BridgeTimeoutHealthEventInput): void;
 export declare function resetAccountHealthStoreForTests(): void;

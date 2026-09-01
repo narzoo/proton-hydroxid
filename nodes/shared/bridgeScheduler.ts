@@ -1,5 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { recordBridgeTimeoutHealthEvent } from './accountHealthStore';
+
 export interface ScheduledBridgeTaskOptions<T> {
 	bridgeKey: string;
 	dedupeKey: string;
@@ -70,11 +72,15 @@ interface BridgeState {
 	lastError?: string;
 	lastStatus?: BridgeStatusSnapshot['status'];
 	lastStatusMessage?: string;
-	recentBridgeErrorLabels: Set<string>;
+	recentBridgeErrorLabels: Map<string, number>;
 }
 
 const DEFAULT_BRIDGE_COOLDOWN_MS = 30_000;
 const DEFAULT_BRIDGE_GAP_MS = 750;
+const DEFAULT_RECENT_BRIDGE_ERROR_WINDOW_MS = Math.max(
+	1_000,
+	Number(process.env.PROTON_BRIDGE_ERROR_WINDOW_MS ?? 2 * 60_000),
+);
 const bridgeStates = new Map<string, BridgeState>();
 
 function getBridgeState(bridgeKey: string): BridgeState {
@@ -90,12 +96,30 @@ function getBridgeState(bridgeKey: string): BridgeState {
 			cooldownUntil: 0,
 			probeDueAt: 0,
 			probeInFlight: false,
-			recentBridgeErrorLabels: new Set(),
+			recentBridgeErrorLabels: new Map(),
 		};
 		bridgeStates.set(bridgeKey, state);
 	}
 
 	return state;
+}
+
+function pruneRecentBridgeErrorLabels(state: BridgeState, now = Date.now()): void {
+	for (const [label, timestamp] of state.recentBridgeErrorLabels.entries()) {
+		if (now - timestamp > DEFAULT_RECENT_BRIDGE_ERROR_WINDOW_MS) {
+			state.recentBridgeErrorLabels.delete(label);
+		}
+	}
+}
+
+function markRecentBridgeError(state: BridgeState, accountLabel: string, now = Date.now()): number {
+	pruneRecentBridgeErrorLabels(state, now);
+	state.recentBridgeErrorLabels.set(accountLabel, now);
+	return state.recentBridgeErrorLabels.size;
+}
+
+function clearBridgeErrorHistory(state: BridgeState): void {
+	state.recentBridgeErrorLabels.clear();
 }
 
 function getQueueDepth(state: BridgeState): number {
@@ -173,6 +197,30 @@ function drainQueueToCooldown(bridgeKey: string, state: BridgeState, reason: str
 	);
 }
 
+function recordBridgeTimeoutEvent(
+	bridgeKey: string,
+	state: BridgeState,
+	task: BridgeTask<any>,
+	kind: 'timeout' | 'cooldown',
+) {
+	try {
+		recordBridgeTimeoutHealthEvent({
+			bridgeKey,
+			nodeName: task.nodeName,
+			accountLabel: task.accountLabel,
+			mailbox: task.mailbox,
+			reason: state.lastError || 'Bridge timeout',
+			kind,
+			bridgeFailures: state.bridgeFailures,
+			queueDepth: getQueueDepth(state),
+			coalescedRequests: state.coalescedRequests,
+		});
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		console.warn(`Proton Hydroxide bridge "${bridgeKey}" could not write timeout health event: ${message}`);
+	}
+}
+
 async function maybeProbeBridge(
 	bridgeKey: string,
 	state: BridgeState,
@@ -214,6 +262,7 @@ async function maybeProbeBridge(
 		state.probeDueAt = 0;
 		state.coalescedRequests = 0;
 		state.lastError = undefined;
+		clearBridgeErrorHistory(state);
 		logStateOnce(
 			bridgeKey,
 			state,
@@ -246,6 +295,7 @@ async function maybeProbeBridge(
 				state.probeDueAt = 0;
 				state.coalescedRequests = 0;
 				state.lastError = undefined;
+				clearBridgeErrorHistory(state);
 				state.probe = fallbackProbe;
 				state.probeLabel = fallbackLabel;
 				logStateOnce(
@@ -307,7 +357,7 @@ async function pumpBridgeQueue(bridgeKey: string, state: BridgeState, gapMs: num
 				state.cooldownUntil = 0;
 				state.probeDueAt = 0;
 				state.lastError = undefined;
-				state.recentBridgeErrorLabels.clear();
+				clearBridgeErrorHistory(state);
 
 				if (task.probe) {
 					state.probe = task.probe;
@@ -334,11 +384,12 @@ async function pumpBridgeQueue(bridgeKey: string, state: BridgeState, gapMs: num
 			} catch (error) {
 				if (isBridgeLevelError(error)) {
 					state.lastError = error instanceof Error ? error.message : String(error);
-					state.recentBridgeErrorLabels.add(task.accountLabel);
+					const recentBridgeErrorAccounts = markRecentBridgeError(state, task.accountLabel);
 
-					if (!isGlobalBridgeOutageError(error) && state.recentBridgeErrorLabels.size < 3) {
+					if (!isGlobalBridgeOutageError(error) && recentBridgeErrorAccounts < 3) {
+						recordBridgeTimeoutEvent(bridgeKey, state, task, 'timeout');
 						console.warn(
-							`Proton Hydroxide bridge "${bridgeKey}" account "${task.accountLabel}" [${task.mailbox}] timed out; continuing with the remaining bridge queue (recentBridgeErrorAccounts=${state.recentBridgeErrorLabels.size}/3).`,
+							`Proton Hydroxide bridge "${bridgeKey}" account "${task.accountLabel}" [${task.mailbox}] timed out; continuing with the remaining bridge queue (recentBridgeErrorAccounts=${recentBridgeErrorAccounts}/3, windowMs=${DEFAULT_RECENT_BRIDGE_ERROR_WINDOW_MS}).`,
 						);
 						task.resolve({
 							kind: 'bridge-error',
@@ -354,6 +405,7 @@ async function pumpBridgeQueue(bridgeKey: string, state: BridgeState, gapMs: num
 					state.bridgeFailures += 1;
 					state.cooldownUntil = Date.now() + cooldownMs;
 					state.probeDueAt = state.cooldownUntil;
+					recordBridgeTimeoutEvent(bridgeKey, state, task, 'cooldown');
 					logStateOnce(
 						bridgeKey,
 						state,

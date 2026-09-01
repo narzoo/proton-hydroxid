@@ -4,7 +4,7 @@ Stable polling community nodes for Proton via Hydroxide in n8n.
 
 ## Account isolation and health monitoring
 
-Version `0.1.7` prevents one Proton account with an expired session, invalid bridge
+Version `0.1.8` prevents one Proton account with an expired session, invalid bridge
 password, or required CAPTCHA from delaying successful accounts:
 
 - successful account results are emitted immediately instead of waiting for the full cycle;
@@ -15,13 +15,15 @@ password, or required CAPTCHA from delaying successful accounts:
 - changing the account bridge password clears its quarantine immediately;
 - successful recovery automatically resumes polling;
 - health state survives n8n restarts in `.n8n/proton-health/quarantine.json`.
+- bridge timeout and bridge cooldown events are also written to the same health
+  file so the host-side Mattermost notifier can alert on transport stalls.
 
 The health file contains labels, usernames, timestamps, status, and error messages.
 It does not contain account passwords or bridge tokens.
 
 The optional host-side notifier is available at
-`ops/proton-health-notify.py`. It sends new quarantine, recovery, stale-monitor,
-and six-hour reminder messages to a Mattermost incoming webhook. Configure it
+`ops/proton-health-notify.py`. It sends new quarantine, recovery, bridge timeout,
+bridge cooldown, stale-monitor, and six-hour reminder messages to a Mattermost incoming webhook. Configure it
 using `ops/proton-health-notify.env.example`; never commit the real webhook URL.
 Set `MATTERMOST_CHANNEL` when the webhook must override its default channel.
 
