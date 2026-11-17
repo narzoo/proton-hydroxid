@@ -2,12 +2,14 @@
 import fcntl
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HEALTH_FILE = Path(
@@ -27,6 +29,7 @@ WEBHOOK_URL = os.environ.get("MATTERMOST_WEBHOOK_URL", "").strip()
 MATTERMOST_CHANNEL = os.environ.get("MATTERMOST_CHANNEL", "").strip()
 REMINDER_SECONDS = int(os.environ.get("PROTON_HEALTH_REMINDER_SECONDS", "21600"))
 STALE_SECONDS = int(os.environ.get("PROTON_HEALTH_STALE_SECONDS", "900"))
+N8N_CONTAINER = os.environ.get("PROTON_HEALTH_N8N_CONTAINER", "n8n-server")
 
 
 def utc_now():
@@ -144,6 +147,93 @@ def event_message(event):
     )
 
 
+def recent_verified_polls(since):
+    result = subprocess.run(
+        ["docker", "logs", "--since", since.isoformat(), "--timestamps", N8N_CONTAINER],
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    pattern = re.compile(
+        r'^([^ ]+) Proton Hydroxide bridge "([^"]+)" healthy via (.*?) -> (.*?) \[([^\]]+)\]'
+    )
+    verified = {}
+    for line in (result.stdout + "\n" + result.stderr).splitlines():
+        match = pattern.match(line)
+        if not match:
+            continue
+        timestamp, bridge, node, account, mailbox = match.groups()
+        # Docker emits nanoseconds; Python 3.10 accepts at most microseconds.
+        try:
+            at = parse_time(re.sub(r"(\.\d{6})\d+", r"\1", timestamp))
+        except ValueError:
+            continue
+        if at and at >= since and (bridge not in verified or at > verified[bridge][0]):
+            verified[bridge] = (at, node, account, mailbox)
+    return verified
+
+
+def notify_verified_bridge_recoveries(health, state, now, poll_reader=recent_verified_polls):
+    # Older node packages emit cooldown events, but no recovery events. Correlate
+    # those incidents with real completed polls, including across n8n restarts.
+    incidents = state.setdefault("bridgeIncidents", {})
+    latest = {}
+    for event in health.get("events", []):
+        bridge = event.get("bridge")
+        at = parse_time(event.get("createdAt"))
+        if event.get("type") != "bridge_cooldown" or not bridge or not at or not event.get("eventId"):
+            continue
+        if bridge not in latest or at > parse_time(latest[bridge]["createdAt"]):
+            latest[bridge] = event
+    for bridge, event in latest.items():
+        if incidents.get(bridge, {}).get("eventId") != event["eventId"]:
+            incidents[bridge] = {
+                "eventId": event["eventId"], "incidentAt": event["createdAt"],
+            }
+    pending = {}
+    for bridge, incident in incidents.items():
+        if incident.get("recoveredAt"):
+            continue
+        started = parse_time(incident.get("incidentAt"))
+        if not started or started > now or incident["eventId"] not in state["events"]:
+            continue
+        native = [e for e in health.get("events", [])
+                  if e.get("type") == "bridge_recovered" and e.get("bridge") == bridge
+                  and e.get("eventId") in state["events"]
+                  and parse_time(e.get("createdAt"))
+                  and parse_time(e["createdAt"]) > started]
+        if native:
+            incident["recoveredAt"] = max(e["createdAt"] for e in native)
+            continue
+        pending[bridge] = incident
+    if not pending:
+        return
+    # A fresh completed poll is required; an old success or a restart is not proof.
+    since = max(min(parse_time(i["incidentAt"]) for i in pending.values()), now - timedelta(minutes=10))
+    try:
+        verified = poll_reader(since)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        print(f"proton-health-notify: recovery verification unavailable: {error}", file=sys.stderr)
+        return
+    for bridge, incident in pending.items():
+        proof = verified.get(bridge)
+        if not proof or proof[0] <= parse_time(incident["incidentAt"]) or proof[0] > now:
+            continue
+        at, node, account, mailbox = proof
+        recovery_id = f"verified-poll:{incident['eventId']}"
+        if recovery_id not in state["events"]:
+            post_message(
+                "#### RECOVERED: Proton bridge polling resumed\n"
+                f"- Bridge: `{bridge}`\n"
+                f"- Incident: `{incident['incidentAt']}`\n"
+                f"- Verified successful poll: `{at.isoformat()}`\n"
+                f"- Node: `{node}`\n- Account: `{account}`\n- Mailbox: `{mailbox}`\n"
+                "- Confirmed by a completed mail poll, not just a container restart.\n"
+                "- This confirms bridge recovery, not the health of every account."
+            )
+            state["events"][recovery_id] = now.isoformat()
+        incident["recoveredAt"] = at.isoformat()
+        atomic_write(NOTIFIED_FILE, state)
+
+
 def main():
     if not WEBHOOK_URL:
         raise RuntimeError("MATTERMOST_WEBHOOK_URL is not configured")
@@ -217,6 +307,7 @@ def main():
             )
             state["reminders"][key] = now.isoformat()
 
+        notify_verified_bridge_recoveries(health, state, now)
         atomic_write(NOTIFIED_FILE, state)
     return 0
 
